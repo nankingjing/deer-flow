@@ -153,9 +153,9 @@ async def _read_project_document_impl(runtime: Runtime, *, document_id: str, off
         return _error(_BINARY_DECLINE_MESSAGE)
     offset = _clamp(offset, default=0, lower=0, upper=1 << 62)
     limit = _clamp(limit, default=_READ_DEFAULT_LIMIT, lower=1, upper=_READ_MAX_LIMIT)
-    # The character count is content-identity cached (immutable rows, §6.2);
-    # the windowed read decodes only what the page needs — and past-end pages
-    # read nothing at all.
+    # The character count is cached by content identity and serving file
+    # (immutable rows, §6.2); the windowed read decodes only what the page
+    # needs — and past-end pages read nothing at all.
     total_chars = await document_char_count(document_id=row["id"], sha256=row["sha256"], path=serving_path)
     content = await read_document_text_window(serving_path, offset=offset, limit=limit) if offset < total_chars else ""
     return json.dumps(

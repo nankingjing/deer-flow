@@ -504,10 +504,13 @@ async def read_text_serving_path(repo: ProjectDocumentRepository, paths: Paths, 
 _TEXT_READ_CHUNK = 65536
 
 #: Bounded process-local LRU of decoded character counts, keyed by content
-#: identity ``(document_id, sha256)``. Documents are immutable within a row's
-#: lifetime (§6.2/§10.9) and ids are never reused, so a purge simply orphans
-#: an entry until LRU eviction — no invalidation hook needed.
-_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str], int] = OrderedDict()
+#: identity ``(document_id, sha256, serving_path)``. Documents are immutable
+#: within a row's lifetime (§6.2/§10.9) and ids are never reused, so a purge
+#: simply orphans an entry until LRU eviction — no invalidation hook needed.
+#: The serving file is part of the key: an extension-converted row can switch
+#: from its original text to ``derived/converted.md`` while the row identity
+#: stays the same.
+_CHAR_COUNT_CACHE: OrderedDict[tuple[str, str, str], int] = OrderedDict()
 _CHAR_COUNT_CACHE_MAX = 256
 _CHAR_COUNT_CACHE_LOCK = threading.Lock()
 
@@ -552,8 +555,8 @@ def _count_text_chars(path: Path) -> int:
 
 
 def _cached_char_count(document_id: str, sha256: str, path: Path) -> int:
-    """Worker-thread: character count of an immutable document, cached by content identity."""
-    key = (document_id, sha256)
+    """Worker-thread: character count of an immutable serving file, cached by content identity and serving path."""
+    key = (document_id, sha256, str(path))
     with _CHAR_COUNT_CACHE_LOCK:
         cached = _CHAR_COUNT_CACHE.get(key)
         if cached is not None:
@@ -574,7 +577,7 @@ async def read_document_text_window(path: Path, *, offset: int, limit: int) -> s
 
 
 async def document_char_count(*, document_id: str, sha256: str, path: Path) -> int:
-    """Total decoded characters of a serving file, off-loop and content-identity cached."""
+    """Total decoded characters of a serving file, off-loop and cached by content identity and serving path."""
     return await run_file_io(_cached_char_count, document_id, sha256, path)
 
 

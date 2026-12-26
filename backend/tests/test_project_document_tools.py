@@ -206,6 +206,46 @@ class TestReadProjectDocument:
         assert (await read(text_row))["content"] == "# converted by the extension"
         assert (await read(binary_row))["content"] == "# converted by the extension"
 
+    @pytest.mark.parametrize(
+        "original, converted",
+        [
+            (r"{\rtf1 Hello}", "# converted by the extension"),
+            (r"{\rtf1\ansi\deff0 {\fonttbl{\f0 Arial;}}\f0\fs24 Hello world.}", "# Hello world."),
+        ],
+    )
+    async def test_converted_shelf_text_has_its_own_character_count(self, env, monkeypatch, load_document_converter, original, converted):
+        """A row served as raw text before conversion must report the converted length afterward.
+
+        The row's id and original sha256 stay the same while the serving file
+        switches from ``original/`` to ``derived/converted.md``, so a cached
+        character count keyed only by the row identity would outlive the switch.
+        """
+        load_document_converter(lambda path: converted, suffixes=(".rtf",))
+        runtime = _runtime(project_id=env.project["id"])
+        row = await _shelve(env, name="letter.rtf", data=original.encode())
+
+        async def read(offset=0, limit=100):
+            return json.loads(await _read_project_document_impl(runtime, document_id=row["id"], offset=offset, limit=limit))
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: False)
+        first = await read()
+        assert first["total_chars"] == len(original)
+        assert first["content"] == original
+
+        monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
+        whole = await read()
+        assert whole["content"] == converted
+        assert whole["total_chars"] == len(converted)
+
+        page = await read(limit=min(len(original), len(converted)))
+        assert page["truncated"] == (page["returned_chars"] < len(converted))
+        rest = await read(offset=page["returned_chars"])
+        assert page["content"] + rest["content"] == converted
+        assert not rest["truncated"]
+
+        end = await read(offset=len(converted))
+        assert (end["content"], end["returned_chars"], end["truncated"]) == ("", 0, False)
+
     async def test_built_in_suffix_with_text_like_head_is_not_text_served_when_conversion_fails(self, env, monkeypatch, load_document_converter):
         load_document_converter(lambda path: "# unused")
         monkeypatch.setattr("deerflow.projects.tools._resolve_auto_convert", lambda: True)
