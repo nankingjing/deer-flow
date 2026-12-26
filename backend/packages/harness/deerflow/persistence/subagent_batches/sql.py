@@ -70,6 +70,11 @@ _ITEM_PUBLIC_FIELDS = (
     "updated_at",
 )
 _MISSING_USAGE = "_missing_usage"
+# Attribution for pre-``attempts`` usage (or the undetailed remainder of a
+# partially recorded item), frozen when a manual retry clears ``completed_at``
+# and advances ``updated_at``. Internal: stripped from the public projection.
+_LEGACY_FALLBACK = "_legacy_fallback"
+_PRIVATE_USAGE_KEYS = (_MISSING_USAGE, _LEGACY_FALLBACK)
 _ITEM_TIMESTAMP_FIELDS = ("started_at", "dispatch_started_at", "completed_at", "created_at", "updated_at")
 
 # A provider outage is a property of the shared endpoint, not of the item that
@@ -208,26 +213,85 @@ def _attempt_models(attempts: Any, fallback_at: datetime | None) -> Iterator[tup
         yield at, attempt["by_model"]
 
 
+def _residual_usage(token_usage: dict[str, Any]) -> dict[str, int]:
+    """Return the token counters not covered by recorded attempts."""
+    recorded = {key: 0 for key in _USAGE_COUNTERS}
+    for _, by_model in _attempt_models(token_usage.get("attempts"), None):
+        for usage in by_model.values():
+            if isinstance(usage, dict):
+                for key in _USAGE_COUNTERS:
+                    recorded[key] += _usage_count(usage.get(key))
+    return {key: _usage_count(token_usage.get(key)) - recorded[key] for key in _USAGE_COUNTERS}
+
+
+def _legacy_fallback_attribution(
+    token_usage: dict[str, Any],
+    fallback_at: datetime | None,
+    model_name: str | None,
+) -> tuple[datetime | None, str | None]:
+    """Return the time and model for usage that has no attempt details."""
+    legacy = token_usage.get(_LEGACY_FALLBACK)
+    if not isinstance(legacy, dict):
+        return fallback_at, model_name
+    if "at" in legacy:
+        raw_at = legacy.get("at")
+        if raw_at is None or raw_at == "":
+            fallback_at = None
+        else:
+            try:
+                fallback_at = datetime.fromisoformat(str(raw_at))
+            except ValueError:
+                pass
+            else:
+                if fallback_at.tzinfo is None:
+                    fallback_at = fallback_at.replace(tzinfo=UTC)
+    if "model_name" in legacy:
+        model_name = legacy.get("model_name")
+    return fallback_at, model_name
+
+
+def _preserve_legacy_usage_attribution(
+    token_usage: dict[str, Any] | None,
+    *,
+    model_name: str | None,
+    fallback_at: datetime | None,
+) -> dict[str, Any] | None:
+    """Freeze undetailed usage attribution before a manual retry moves its fallback time."""
+    if not isinstance(token_usage, dict) or isinstance(token_usage.get(_LEGACY_FALLBACK), dict):
+        return token_usage
+    rest = _residual_usage(token_usage)
+    if not any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
+        return token_usage
+    preserved = dict(token_usage)
+    preserved[_LEGACY_FALLBACK] = {
+        "at": coerce_iso(fallback_at) if fallback_at is not None else None,
+        "model_name": model_name,
+    }
+    return preserved
+
+
 def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None, *, include_missing: bool = False) -> list[dict[str, Any]]:
     """Split one item's stored usage into (time, model) entries for the usage views.
 
     Attempts recorded with their time and models come first. Whatever the
     top-level totals hold beyond them (usage stored before attempts were
-    recorded) is one entry at the item's model and ``fallback_at``.
+    recorded) is one entry at the item's model and ``fallback_at``, unless the
+    item kept an earlier fallback attribution across a manual retry.
     """
+    fallback_at, fallback_model = _legacy_fallback_attribution(token_usage, fallback_at, model_name)
     entries: list[dict[str, Any]] = []
     for at, by_model in _attempt_models(token_usage.get("attempts"), fallback_at):
         for model, usage in by_model.items():
             if isinstance(usage, dict):
-                entries.append({"model_name": model or model_name, "at": at, **{key: _usage_count(usage.get(key)) for key in _USAGE_COUNTERS}})
-    rest = {key: _usage_count(token_usage.get(key)) - sum(entry[key] for entry in entries) for key in _USAGE_COUNTERS}
+                entries.append({"model_name": model or fallback_model, "at": at, **{key: _usage_count(usage.get(key)) for key in _USAGE_COUNTERS}})
+    rest = _residual_usage(token_usage)
     if any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
-        entries.append({"model_name": model_name, "at": fallback_at, **{key: max(value, 0) for key, value in rest.items()}})
+        entries.append({"model_name": fallback_model, "at": fallback_at, **{key: max(value, 0) for key, value in rest.items()}})
     if include_missing:
         for at, by_model in _attempt_models(token_usage.get(_MISSING_USAGE), fallback_at):
             for model, value in by_model.items():
                 if count := _usage_count(value):
-                    entries.append({"model_name": model or model_name, "at": at, "missing_usage_calls": count})
+                    entries.append({"model_name": model or fallback_model, "at": at, "missing_usage_calls": count})
     return entries
 
 
@@ -272,8 +336,8 @@ class SubagentBatchRepository:
     def _item_dict(row: SubagentBatchItemRow, *, include_result: bool = False) -> dict[str, Any]:
         data = {key: getattr(row, key) for key in _ITEM_PUBLIC_FIELDS}
         usage = row.token_usage
-        if isinstance(usage, dict) and _MISSING_USAGE in usage:
-            data["token_usage"] = {k: v for k, v in usage.items() if k != _MISSING_USAGE} or None
+        if isinstance(usage, dict) and any(key in usage for key in _PRIVATE_USAGE_KEYS):
+            data["token_usage"] = {k: v for k, v in usage.items() if k not in _PRIVATE_USAGE_KEYS} or None
         data["acceptance_verdict"] = validate_acceptance_verdict(row.acceptance_verdict)
         if include_result:
             data["result"] = row.result
@@ -499,9 +563,10 @@ class SubagentBatchRepository:
         ``at`` (when that attempt's usage was written) and its input, output,
         total and cache-read tokens. Usage stored before attempts were recorded
         is one entry at the item's model, dated ``completed_at`` else
-        ``updated_at``. ``updated_since`` keeps entries written at or after it.
-        ``user_id=None`` means no owner filter (the caller decides who may see
-        all users).
+        ``updated_at``; a manual retry keeps that fallback time and model from
+        the attempt that was retried. ``updated_since`` keeps entries written at
+        or after it. ``user_id=None`` means no owner filter (the caller decides
+        who may see all users).
         """
         stmt = (
             select(
@@ -1369,6 +1434,11 @@ class SubagentBatchRepository:
             # SQLite ignores FOR UPDATE. Advance the generation with the reset
             # so a stale read stays stale even if the next attempt fails again.
             generation = item.retry_generation
+            token_usage = _preserve_legacy_usage_attribution(
+                item.token_usage,
+                model_name=item.model_name,
+                fallback_at=item.completed_at or item.updated_at,
+            )
             changed = await session.execute(
                 update(SubagentBatchItemRow)
                 .where(
@@ -1389,6 +1459,7 @@ class SubagentBatchRepository:
                     result_preview=None,
                     result_truncated=False,
                     acceptance_verdict=None,
+                    token_usage=token_usage,
                     completed_at=None,
                     cancel_requested_at=None,
                     not_before=None,

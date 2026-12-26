@@ -819,6 +819,23 @@ def _insert_user_c_item(session_factory, token_usage: dict, *, model_name: str, 
     asyncio.run(insert())
 
 
+def _rewrite_item_attempts(session_factory, item_id: str, attempts: list[dict] | None) -> None:
+    """Shape a stored item's usage as an older record without full attempt detail."""
+
+    async def rewrite():
+        async with session_factory() as session:
+            row = await session.get(SubagentBatchItemRow, item_id)
+            usage = dict(row.token_usage or {})
+            if attempts is None:
+                usage.pop("attempts", None)
+            else:
+                usage["attempts"] = attempts
+            row.token_usage = usage
+            await session.commit()
+
+    asyncio.run(rewrite())
+
+
 class TestConsoleBatchItemAttempts:
     def test_missing_batch_report_only_invalidates_affected_costs(self, client, session_factory, monkeypatch):
         earlier = NOW - timedelta(days=3)
@@ -910,3 +927,164 @@ class TestConsoleBatchItemAttempts:
         assert data["total_tokens"] == 50
         assert data["by_model"]["minimax-m2"]["input_tokens"] == 40
         assert data["total_batch_items"] == 1
+
+    def test_retry_keeps_legacy_total_usage_on_its_original_day_and_model(self, client, session_factory, monkeypatch):
+        spent = NOW - timedelta(days=3)
+        legacy = {"input_tokens": 700, "output_tokens": 0, "total_tokens": 700}
+
+        async def fail_legacy():
+            repo = SubagentBatchRepository(session_factory)
+            await create_batch(repo, count=1, max_attempts=1)
+            [item] = await repo.claim_items(now=spent, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(repo, item["id"], owner="worker", at=spent, token_usage=legacy, model_name="model-a")
+            return item["id"]
+
+        item_id = asyncio.run(fail_legacy())
+        _rewrite_item_attempts(session_factory, item_id, None)
+
+        async def retry():
+            repo = SubagentBatchRepository(session_factory)
+            assert await repo.retry_item("batch-1", item_id, user_id="user-1")
+            [item] = await repo.list_items("batch-1", user_id="user-1")
+            usage = item["token_usage"] or {}
+            assert "attempts" not in usage
+            assert not any(key.startswith("_") for key in usage)
+
+        asyncio.run(retry())
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-1"))
+
+        recent = client.get("/api/console/usage", params={"days": 1}).json()
+        assert recent["total_tokens"] == 0
+        assert recent["total_batch_items"] == 0
+        week = client.get("/api/console/usage", params={"days": 7}).json()
+        week_days = {d["date"]: d for d in week["days"]}
+        assert week["total_tokens"] == 700
+        assert week["total_batch_items"] == 1
+        assert week["by_model"]["model-a"]["tokens"] == 700
+        assert "model-b" not in week["by_model"]
+        assert week_days[spent.date().isoformat()]["total_tokens"] == 700
+        assert week_days[spent.date().isoformat()]["batch_items"] == 1
+        assert week_days[NOW.date().isoformat()]["total_tokens"] == 0
+        assert week_days[NOW.date().isoformat()]["batch_items"] == 0
+
+        async def retry_success():
+            repo = SubagentBatchRepository(session_factory)
+            [item] = await repo.claim_items(now=NOW, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(
+                repo,
+                item["id"],
+                owner="worker",
+                succeeded=True,
+                at=NOW,
+                token_usage={"input_tokens": 300, "output_tokens": 0, "total_tokens": 300},
+                model_name="model-b",
+            )
+
+        asyncio.run(retry_success())
+        recent = client.get("/api/console/usage", params={"days": 1}).json()
+        assert recent["total_tokens"] == 300
+        assert recent["by_model"]["model-b"]["tokens"] == 300
+        assert "model-a" not in recent["by_model"]
+        week = client.get("/api/console/usage", params={"days": 7}).json()
+        week_days = {d["date"]: d for d in week["days"]}
+        assert week["total_tokens"] == 1000
+        assert week["by_model"]["model-a"]["tokens"] == 700
+        assert week["by_model"]["model-b"]["tokens"] == 300
+        assert week_days[spent.date().isoformat()]["total_tokens"] == 700
+        assert week_days[NOW.date().isoformat()]["total_tokens"] == 300
+
+    def test_retry_keeps_partial_legacy_usage_on_its_original_day(self, client, session_factory, monkeypatch):
+        spent = NOW - timedelta(days=3)
+        partial_attempt = {"at": spent.isoformat(), "by_model": {"model-a": {"input_tokens": 200, "output_tokens": 0, "total_tokens": 200}}}
+
+        async def fail_partial():
+            repo = SubagentBatchRepository(session_factory)
+            await create_batch(repo, count=1, max_attempts=1)
+            [item] = await repo.claim_items(now=spent, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(
+                repo,
+                item["id"],
+                owner="worker",
+                at=spent,
+                token_usage={"input_tokens": 700, "output_tokens": 0, "total_tokens": 700},
+                model_name="model-a",
+            )
+            return item["id"]
+
+        item_id = asyncio.run(fail_partial())
+        _rewrite_item_attempts(session_factory, item_id, [partial_attempt])
+
+        async def retry():
+            repo = SubagentBatchRepository(session_factory)
+            assert await repo.retry_item("batch-1", item_id, user_id="user-1")
+
+        asyncio.run(retry())
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-1"))
+        recent = client.get("/api/console/usage", params={"days": 1})
+        assert recent.status_code == 200, recent.text
+        assert recent.json()["total_tokens"] == 0
+        week = client.get("/api/console/usage", params={"days": 7}).json()
+        week_days = {d["date"]: d for d in week["days"]}
+        assert week["total_tokens"] == 700
+        assert week["by_model"]["model-a"]["tokens"] == 700
+        assert week_days[spent.date().isoformat()]["total_tokens"] == 700
+
+        async def retry_success():
+            repo = SubagentBatchRepository(session_factory)
+            [item] = await repo.claim_items(now=NOW, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(
+                repo,
+                item["id"],
+                owner="worker",
+                succeeded=True,
+                at=NOW,
+                token_usage={"input_tokens": 300, "output_tokens": 0, "total_tokens": 300},
+                model_name="model-b",
+            )
+
+        asyncio.run(retry_success())
+        recent = client.get("/api/console/usage", params={"days": 1}).json()
+        assert recent["total_tokens"] == 300
+        assert recent["by_model"]["model-b"]["tokens"] == 300
+        week = client.get("/api/console/usage", params={"days": 7}).json()
+        assert week["total_tokens"] == 1000
+        assert week["by_model"]["model-a"]["tokens"] == 700
+        assert week["by_model"]["model-b"]["tokens"] == 300
+
+    def test_repeated_retry_keeps_the_first_legacy_attribution(self, client, session_factory, monkeypatch):
+        spent = NOW - timedelta(days=3)
+
+        async def fail_legacy():
+            repo = SubagentBatchRepository(session_factory)
+            await create_batch(repo, count=1, max_attempts=1)
+            [item] = await repo.claim_items(now=spent, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(
+                repo,
+                item["id"],
+                owner="worker",
+                at=spent,
+                token_usage={"input_tokens": 700, "output_tokens": 0, "total_tokens": 700},
+                model_name="model-a",
+            )
+            return item["id"]
+
+        item_id = asyncio.run(fail_legacy())
+        _rewrite_item_attempts(session_factory, item_id, None)
+
+        async def retry_twice():
+            repo = SubagentBatchRepository(session_factory)
+            assert await repo.retry_item("batch-1", item_id, user_id="user-1")
+            [item] = await repo.claim_items(now=NOW, lease_owner="worker", lease_seconds=60, limit=1)
+            assert await finalize_item(repo, item["id"], owner="worker", at=NOW, token_usage=None, model_name="model-b")
+            assert await repo.retry_item("batch-1", item_id, user_id="user-1")
+
+        asyncio.run(retry_twice())
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-1"))
+        assert client.get("/api/console/usage", params={"days": 1}).json()["total_tokens"] == 0
+        week = client.get("/api/console/usage", params={"days": 7}).json()
+        week_days = {d["date"]: d for d in week["days"]}
+        assert week["total_tokens"] == 700
+        assert week["by_model"]["model-a"]["tokens"] == 700
+        assert "model-b" not in week["by_model"]
+        assert week_days[spent.date().isoformat()]["total_tokens"] == 700
+        assert week_days[NOW.date().isoformat()]["total_tokens"] == 0
